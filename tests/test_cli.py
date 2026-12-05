@@ -18,6 +18,7 @@ from pytest_mock import MockerFixture
 
 from frequenz.client.marketmetering.__main__ import CSV_FIELDS, SAMPLE_CSV_FIELDS, cli
 from frequenz.client.marketmetering.types import (
+    ActivationFilter,
     DataQuality,
     EnergyFlowDirection,
     MarketArea,
@@ -253,6 +254,30 @@ async def test_stream_raw_defaults_to_text(mocker: MockerFixture) -> None:
     )
     assert result.exit_code == 0, result.output
     assert result.stdout.startswith(",".join(SAMPLE_CSV_FIELDS))
+
+
+async def test_stream_without_locations_streams_all(mocker: MockerFixture) -> None:
+    """`stream` without arguments streams every Market Location, active or not."""
+    client = _two_page_client(mocker)
+    requested: list[MarketLocationRef] = []
+
+    async def stream_samples(
+        *, market_locations: list[MarketLocationRef], **_: object
+    ) -> AsyncIterator[MarketLocationSeries]:
+        requested.extend(market_locations)
+        return
+        yield  # pylint: disable=unreachable
+
+    client.stream_samples = stream_samples
+
+    result = await CliRunner().invoke(
+        cli, ["--url", "grpc://x", "--auth-key", "key", "stream"]
+    )
+
+    assert result.exit_code == 0, result.output
+    filters = client.list_market_locations.await_args.kwargs["filters"]
+    assert filters.activation_filter is ActivationFilter.ALL
+    assert [r.market_location_id.value for r in requested] == ["111", "222"]
 
 
 async def test_credentials_fall_back_to_frequenz_env_vars(

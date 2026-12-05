@@ -22,6 +22,8 @@
 - CLI: `stream` writes one CSV row per sample to stdout, e.g.
   `marketmetering-cli stream EU_DE:51004245647:MALO_ID -d IMPORT -d EXPORT
   --start-time 2026-10-01 --end-time 2026-11-01 > samples.csv`.
+- CLI: `stream` without Market Locations streams all of the enterprise's
+  Market Locations, active or not.
 - CLI: when neither an auth key nor a signing secret is given, both are read
   from `FREQUENZ_API_KEY` and `FREQUENZ_API_SECRET`. `MARKETMETERING_API_*` and
   the flags still take precedence, and the two are never mixed.

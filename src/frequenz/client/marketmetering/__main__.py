@@ -10,7 +10,7 @@ import shlex
 import sys
 from datetime import datetime, timezone
 from pprint import pformat
-from typing import Any, Iterator
+from typing import Any, AsyncIterator, Iterator, Sequence
 
 import asyncclick as click
 from prompt_toolkit import PromptSession
@@ -375,11 +375,27 @@ class MarketLocationParamType(click.ParamType[MarketLocationRef]):
             self.fail(str(e), param, ctx)
 
 
+async def all_market_locations(
+    client: MarketMeteringApiClient, activation_filter: ActivationFilter
+) -> AsyncIterator[MarketLocationEntry]:
+    """Yield the Market Locations matching the filter, across all pages."""
+    filters = MarketLocationsFilter(activation_filter=activation_filter)
+    next_page = None
+    while True:
+        entries, next_page = await client.list_market_locations(
+            filters=filters,
+            pagination_params=next_page,
+        )
+        for entry in entries:
+            yield entry
+        if next_page is None:
+            return
+
+
 @cli.command("stream")
 @click.pass_context
 @click.argument(
     "market-locations",
-    required=True,
     type=MarketLocationParamType(),
     nargs=-1,
 )
@@ -423,7 +439,7 @@ class MarketLocationParamType(click.ParamType[MarketLocationRef]):
 # pylint: disable=too-many-arguments,too-many-positional-arguments
 async def stream_cmd(
     ctx: click.Context,
-    market_locations: tuple[MarketLocationRef, ...],
+    market_locations: Sequence[MarketLocationRef],
     direction: tuple[str, ...],
     metric: tuple[str, ...],
     start_time: datetime | None,
@@ -439,6 +455,9 @@ async def stream_cmd(
         EU_DE:DE01234567890:MALO_ID
 
     Valid types: MALO_ID, MPAN, ESI_ID, NMI, OTHER
+
+    Without MARKET_LOCATIONS, streams all Market Locations of the
+    enterprise, active or not.
 
     Every sample becomes one CSV row on stdout, unless `--format text` or
     `--raw`.
@@ -470,6 +489,15 @@ async def stream_cmd(
     resampling = None
     if resolution:
         resampling = ResamplingOptions(resolution=TimeResolution[resolution])
+
+    if not market_locations:
+        market_locations = [
+            entry.market_location_detail.market_location_ref
+            async for entry in all_market_locations(client, ActivationFilter.ALL)
+        ]
+        if not market_locations:
+            click.echo("No market locations found.", err=True)
+            return
 
     click.echo(
         f"Streaming from {len(market_locations)} market location(s)...", err=True
@@ -604,10 +632,6 @@ async def list_cmd(
     client: MarketMeteringApiClient = ctx.obj["client"]
     raw: bool = ctx.obj["raw"]
 
-    filters = MarketLocationsFilter(
-        activation_filter=ActivationFilter[activation],
-    )
-
     writer = (
         csv.DictWriter(sys.stdout, fieldnames=CSV_FIELDS, lineterminator="\n")
         if output_format == "csv"
@@ -617,21 +641,12 @@ async def list_cmd(
         writer.writeheader()
 
     total = 0
-    next_page = None
-    while True:
-        entries, next_page = await client.list_market_locations(
-            filters=filters,
-            pagination_params=next_page,
-        )
-        for entry in entries:
-            if writer:
-                writer.writerow(csv_row(entry))
-            else:
-                print_detail(entry.market_location_detail, raw=raw)
-            total += 1
-
-        if next_page is None:
-            break
+    async for entry in all_market_locations(client, ActivationFilter[activation]):
+        if writer:
+            writer.writerow(csv_row(entry))
+        else:
+            print_detail(entry.market_location_detail, raw=raw)
+        total += 1
 
     click.echo(f"Total: {total} location(s)", err=True)
 
