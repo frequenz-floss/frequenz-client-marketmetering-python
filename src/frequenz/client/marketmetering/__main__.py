@@ -10,7 +10,7 @@ import shlex
 import sys
 from datetime import datetime, timezone
 from pprint import pformat
-from typing import Any
+from typing import Any, AsyncIterator, Iterator, Sequence
 
 import asyncclick as click
 from prompt_toolkit import PromptSession
@@ -168,6 +168,44 @@ def csv_row(entry: MarketLocationEntry) -> dict[str, Any]:
         "update_time": detail.update_time.isoformat(),
         "last_deactivated_time": deactivated.isoformat() if deactivated else "",
     }
+
+
+SAMPLE_CSV_FIELDS = [
+    "enterprise_id",
+    "market_area",
+    "location_id",
+    "id_type",
+    "direction",
+    "metric_type",
+    "metric_unit",
+    "resolution",
+    "sample_time",
+    "value",
+    "quality",
+    "revision",
+    "update_time",
+]
+
+
+def sample_csv_rows(series: MarketLocationSeries) -> Iterator[dict[str, Any]]:
+    """Flatten a series into one row per sample, keyed by `SAMPLE_CSV_FIELDS`."""
+    ref = series.market_location_ref
+    for sample in series.samples:
+        yield {
+            "enterprise_id": ref.enterprise_id,
+            "market_area": ref.market_area.name,
+            "location_id": ref.market_location_id.value,
+            "id_type": ref.market_location_id.type.name,
+            "direction": series.direction.name,
+            "metric_type": series.metric_type.name,
+            "metric_unit": series.metric_unit.name,
+            "resolution": series.resolution.name,
+            "sample_time": sample.sample_time.isoformat(),
+            "value": "" if sample.value is None else sample.value,
+            "quality": sample.quality.name,
+            "revision": "" if sample.revision is None else sample.revision,
+            "update_time": sample.update_time.isoformat() if sample.update_time else "",
+        }
 
 
 def print_operation_result(
@@ -337,11 +375,27 @@ class MarketLocationParamType(click.ParamType[MarketLocationRef]):
             self.fail(str(e), param, ctx)
 
 
+async def all_market_locations(
+    client: MarketMeteringApiClient, activation_filter: ActivationFilter
+) -> AsyncIterator[MarketLocationEntry]:
+    """Yield the Market Locations matching the filter, across all pages."""
+    filters = MarketLocationsFilter(activation_filter=activation_filter)
+    next_page = None
+    while True:
+        entries, next_page = await client.list_market_locations(
+            filters=filters,
+            pagination_params=next_page,
+        )
+        for entry in entries:
+            yield entry
+        if next_page is None:
+            return
+
+
 @cli.command("stream")
 @click.pass_context
 @click.argument(
     "market-locations",
-    required=True,
     type=MarketLocationParamType(),
     nargs=-1,
 )
@@ -376,15 +430,22 @@ class MarketLocationParamType(click.ParamType[MarketLocationRef]):
     type=click.Choice([r.name for r in TimeResolution if r.name != "UNSPECIFIED"]),
     help="Resampling resolution",
 )
+@click.option(
+    "--format",
+    "output_format",
+    type=click.Choice(["text", "csv"]),
+    help="Output format (default: csv, or text with `--raw`)",
+)
 # pylint: disable=too-many-arguments,too-many-positional-arguments
 async def stream_cmd(
     ctx: click.Context,
-    market_locations: tuple[MarketLocationRef, ...],
+    market_locations: Sequence[MarketLocationRef],
     direction: tuple[str, ...],
     metric: tuple[str, ...],
     start_time: datetime | None,
     end_time: datetime | None,
     resolution: str | None,
+    output_format: str | None,
 ) -> None:
     """Stream metering samples from Market Locations.
 
@@ -395,6 +456,12 @@ async def stream_cmd(
 
     Valid types: MALO_ID, MPAN, ESI_ID, NMI, OTHER
 
+    Without MARKET_LOCATIONS, streams all Market Locations of the
+    enterprise, active or not.
+
+    Every sample becomes one CSV row on stdout, unless `--format text` or
+    `--raw`.
+
     Args:
         ctx: Click context with client and options.
         market_locations: Market location references to stream.
@@ -403,9 +470,12 @@ async def stream_cmd(
         start_time: Optional start time for historical data.
         end_time: Optional end time.
         resolution: Optional resampling resolution.
+        output_format: Output format, `text` or `csv`.
     """
     client: MarketMeteringApiClient = ctx.obj["client"]
     raw: bool = ctx.obj["raw"]
+    if output_format is None:
+        output_format = "text" if raw else "csv"
 
     directions = [EnergyFlowDirection[d] for d in direction]
     metric_types = [MetricType[m] for m in metric]
@@ -420,9 +490,26 @@ async def stream_cmd(
     if resolution:
         resampling = ResamplingOptions(resolution=TimeResolution[resolution])
 
+    if not market_locations:
+        market_locations = [
+            entry.market_location_detail.market_location_ref
+            async for entry in all_market_locations(client, ActivationFilter.ALL)
+        ]
+        if not market_locations:
+            click.echo("No market locations found.", err=True)
+            return
+
     click.echo(
         f"Streaming from {len(market_locations)} market location(s)...", err=True
     )
+
+    writer = (
+        csv.DictWriter(sys.stdout, fieldnames=SAMPLE_CSV_FIELDS, lineterminator="\n")
+        if output_format == "csv"
+        else None
+    )
+    if writer:
+        writer.writeheader()
 
     try:
         async for series in client.stream_samples(
@@ -433,7 +520,11 @@ async def stream_cmd(
             end_time=end_time,
             resampling=resampling,
         ):
-            print_series(series, raw=raw)
+            if writer:
+                writer.writerows(sample_csv_rows(series))
+                sys.stdout.flush()
+            else:
+                print_series(series, raw=raw)
     except KeyboardInterrupt:
         click.echo("\nStream interrupted.", err=True)
 
@@ -541,10 +632,6 @@ async def list_cmd(
     client: MarketMeteringApiClient = ctx.obj["client"]
     raw: bool = ctx.obj["raw"]
 
-    filters = MarketLocationsFilter(
-        activation_filter=ActivationFilter[activation],
-    )
-
     writer = (
         csv.DictWriter(sys.stdout, fieldnames=CSV_FIELDS, lineterminator="\n")
         if output_format == "csv"
@@ -554,21 +641,12 @@ async def list_cmd(
         writer.writeheader()
 
     total = 0
-    next_page = None
-    while True:
-        entries, next_page = await client.list_market_locations(
-            filters=filters,
-            pagination_params=next_page,
-        )
-        for entry in entries:
-            if writer:
-                writer.writerow(csv_row(entry))
-            else:
-                print_detail(entry.market_location_detail, raw=raw)
-            total += 1
-
-        if next_page is None:
-            break
+    async for entry in all_market_locations(client, ActivationFilter[activation]):
+        if writer:
+            writer.writerow(csv_row(entry))
+        else:
+            print_detail(entry.market_location_detail, raw=raw)
+        total += 1
 
     click.echo(f"Total: {total} location(s)", err=True)
 
